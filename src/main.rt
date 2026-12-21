@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+
+mod ripple;
+
+fn main() {
+    ripple::run();
+}

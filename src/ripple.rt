@@ -1,0 +1,550 @@
+//! Shared Rattle Rust-dialect / rustc engine. All input is data, never code.
+use std::io::{self, IsTerminal, Read, Write};
+
+const MAX_LINE: usize = 8192;
+const MAX_NAMES: usize = 256;
+const MAX_DEPTH: usize = 24;
+const MAX_VISITS: usize = 384;
+const MAX_FRAME: usize = 65536;
+const RESET: &str = "\x1b[0m";
+const DIM: &str = "\x1b[90m";
+const MINT: &str = "\x1b[1;92m";
+const SKY: &str = "\x1b[1;96m";
+const GOLD: &str = "\x1b[93m";
+
+enum Node {
+    Ref(String),
+    Group(bool, Vec<Node>),
+    Copy(String, String),
+    Button(String, String),
+    Scale(String, i32, i32, i32, bool), // label, default, min, max, editable
+    Check(String, bool),
+    Divider,
+}
+
+// Parsing is local to one assignment. A draft can be painted but cannot
+// overwrite committed state or perform an action.
+type Parsed<T> = Result<T, &'static str>;
+struct Parser<'a> {
+    rest: &'a str,
+    draft: bool,
+}
+
+impl Parser<'_> {
+    fn take(&mut self, token: &str) -> bool {
+        self.rest = self.rest.trim_start();
+        if let Some(tail) = self.rest.strip_prefix(token) {
+            self.rest = tail;
+            return true;
+        }
+        false
+    }
+
+    fn need(&mut self, token: &str) -> Parsed<()> {
+        if self.take(token) {
+            Ok(())
+        } else {
+            Err("expected delimiter")
+        }
+    }
+
+    fn name(&mut self) -> Parsed<String> {
+        self.rest = self.rest.trim_start();
+        let mut n = 0;
+        for b in self.rest.bytes() {
+            if b == b'_' || b.is_ascii_alphabetic() || (n > 0 && b.is_ascii_digit()) {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        if n == 0 || n > 64 {
+            return Err("invalid name");
+        }
+        let name = self.rest[..n].to_string();
+        self.rest = &self.rest[n..];
+        Ok(name)
+    }
+
+    fn number(&mut self) -> Parsed<i32> {
+        self.need(",")?;
+        self.rest = self.rest.trim_start();
+        let mut n = 0;
+        for b in self.rest.bytes() {
+            if b.is_ascii_digit() || (n == 0 && b == b'-') {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        let number = self.rest[..n]
+            .parse::<i32>()
+            .map_err(|_| "expected integer")?;
+        self.rest = &self.rest[n..];
+        Ok(number)
+    }
+
+    fn string(&mut self) -> Parsed<String> {
+        self.need("\"")?;
+        let mut out = String::new();
+        let mut escaped = false;
+        for (i, c) in self.rest.char_indices() {
+            if escaped {
+                out.push(match c {
+                    'n' | 't' | 'r' => ' ',
+                    '"' | '\\' | '/' => c,
+                    _ => return Err("bad escape"),
+                });
+                escaped = false;
+            } else if c == '"' {
+                self.rest = &self.rest[i + 1..];
+                return Ok(out);
+            } else if c == '\\' {
+                escaped = true;
+            } else if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                out.push(' ');
+            } else {
+                out.push(c);
+            }
+        }
+        if !self.draft {
+            return Err("unclosed string");
+        }
+        self.rest = "";
+        out.push('…');
+        Ok(out)
+    }
+
+    fn group(&mut self, depth: usize, card: bool) -> Parsed<Node> {
+        self.need("[")?;
+        let mut children = Vec::new();
+        while !self.take("]") {
+            if self.draft && self.rest.is_empty() {
+                break;
+            }
+            children.push(self.node(depth + 1)?);
+            if self.take("]") {
+                break;
+            }
+            if self.draft && self.rest.is_empty() {
+                break;
+            }
+            self.need(",")?;
+        }
+        Ok(Node::Group(card, children))
+    }
+
+    fn node(&mut self, depth: usize) -> Parsed<Node> {
+        if depth > MAX_DEPTH {
+            return Err("nesting limit");
+        }
+        let tag = self.name()?;
+        if !self.take("(") {
+            return Ok(Node::Ref(tag));
+        }
+        let node = match tag.as_str() {
+            "Stack" | "Card" => self.group(depth, tag == "Card")?,
+            "Text" | "Heading" | "Badge" | "Code" => Node::Copy(tag, self.string()?),
+            "Divider" => Node::Divider,
+            "Button" | "Slider" | "Meter" | "Checkbox" => {
+                let label = self.string()?;
+                if self.draft && self.rest.trim().is_empty() {
+                    return Ok(Node::Copy("Text".to_string(), label));
+                }
+                if tag == "Button" {
+                    self.need(",")?;
+                    let action = self.string()?;
+                    if action.trim() != action || action.is_empty() || action.len() > 128 {
+                        return Err("invalid action");
+                    }
+                    Node::Button(label, action)
+                } else if tag == "Checkbox" {
+                    self.need(",")?;
+                    let checked = self.take("true");
+                    if !checked {
+                        self.need("false")?;
+                    }
+                    Node::Check(label, checked)
+                } else {
+                    let value = self.number()?;
+                    let slider = tag == "Slider";
+                    let min = if slider { self.number()? } else { 0 };
+                    let max = self.number()?;
+                    if max <= min {
+                        return Err("invalid range");
+                    }
+                    Node::Scale(label, value.clamp(min, max), min, max, slider)
+                }
+            }
+            _ => return Err("unknown component"),
+        };
+        if !self.draft || !self.rest.trim().is_empty() {
+            self.need(")")?;
+        }
+        Ok(node)
+    }
+
+    fn assignment(&mut self) -> Parsed<Binding> {
+        let id = self.name()?;
+        self.need("=")?;
+        let node = self.node(0)?;
+        if !self.rest.trim().is_empty() {
+            return Err("trailing data");
+        }
+        Ok(Binding {
+            id,
+            node,
+            edit: None,
+        })
+    }
+}
+
+struct Binding {
+    id: String,
+    node: Node,
+    edit: Option<i32>,
+}
+
+impl Binding {
+    // Keep local changes through a new default, but never across a type change.
+    fn replace(&mut self, mut next: Binding) {
+        match (&self.node, &next.node) {
+            (Node::Scale(_, _, _, _, true), Node::Scale(_, _, low, high, true)) => {
+                next.edit = self.edit.map(|v| v.clamp(*low, *high));
+            }
+            (Node::Check(_, _), Node::Check(_, _)) => next.edit = self.edit,
+            _ => {}
+        }
+        *self = next;
+    }
+}
+
+struct View {
+    body: String,
+    actions: Vec<String>,
+    visible: Vec<String>,
+    path: Vec<String>,
+    visits: usize,
+    pending: usize,
+    problem: &'static str,
+}
+
+impl View {
+    fn build(store: &[Binding], draft: Option<&Binding>) -> Self {
+        let mut view = Self {
+            body: String::new(),
+            actions: Vec::new(),
+            visible: Vec::new(),
+            path: Vec::new(),
+            visits: 0,
+            pending: 0,
+            problem: "",
+        };
+        view.resolve(store, draft, "root", 0, 0);
+        view
+    }
+
+    fn resolve(
+        &mut self,
+        store: &[Binding],
+        draft: Option<&Binding>,
+        id: &str,
+        level: usize,
+        depth: usize,
+    ) {
+        if self.path.iter().any(|p| p == id) {
+            self.body
+                .push_str(&format!("  {GOLD}! cycle: {id}{RESET}\n"));
+            self.problem = "cycle";
+            return;
+        }
+        // Replacements are atomic: preview only a previously unbound name.
+        let binding = store
+            .iter()
+            .find(|b| b.id == id)
+            .or_else(|| draft.filter(|b| b.id == id));
+        if let Some(b) = binding {
+            self.path.push(id.to_string());
+            self.walk(store, draft, &b.node, Some(b), level, depth);
+            self.path.pop();
+        } else {
+            self.pending += 1;
+            self.body
+                .push_str(&format!("  {}{DIM}··· {id}{RESET}\n", "  ".repeat(level)));
+        }
+    }
+
+    fn walk(
+        &mut self,
+        store: &[Binding],
+        draft: Option<&Binding>,
+        node: &Node,
+        binding: Option<&Binding>,
+        level: usize,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH || self.visits >= MAX_VISITS || self.body.len() >= MAX_FRAME {
+            self.problem = "render limit";
+            return;
+        }
+        self.visits += 1;
+        let pad = "  ".repeat(level + 1);
+        let id = binding.map(|b| b.id.as_str()).unwrap_or("");
+        let edit = binding.and_then(|b| b.edit);
+        let row = match node {
+            Node::Ref(name) => {
+                self.resolve(store, draft, name, level, depth + 1);
+                return;
+            }
+            Node::Group(card, children) => {
+                if *card {
+                    self.body.push_str(&format!(
+                        "{pad}{DIM}╭──────────────────────────────{RESET}\n"
+                    ));
+                }
+                for item in children {
+                    self.walk(
+                        store,
+                        draft,
+                        item,
+                        None,
+                        level + usize::from(*card),
+                        depth + 1,
+                    );
+                    if self.problem == "render limit" {
+                        break;
+                    }
+                }
+                if *card {
+                    self.body.push_str(&format!(
+                        "{pad}{DIM}╰──────────────────────────────{RESET}\n"
+                    ));
+                }
+                return;
+            }
+            Node::Copy(kind, s) => match kind.as_str() {
+                "Heading" => format!("{SKY}◆ {s}"),
+                "Badge" => format!("{MINT}‹ {s} ›"),
+                "Code" => format!("{GOLD}│ {s}"),
+                _ => s.clone(),
+            },
+            Node::Button(label, action) => {
+                self.actions.push(action.clone());
+                format!("\x1b[1;30;106m  {label}  {RESET}  {DIM}:click {action}")
+            }
+            Node::Scale(label, value, low, high, slider) => {
+                let v = edit.unwrap_or(*value);
+                let fraction =
+                    (i64::from(v) - i64::from(*low)) * 100 / (i64::from(*high) - i64::from(*low));
+                let fill = fraction as usize / 5;
+                let hint = if *slider && !id.is_empty() {
+                    self.visible.push(id.to_string());
+                    format!("  {DIM}:set {id} {v}")
+                } else {
+                    String::new()
+                };
+                let color = if *slider { SKY } else { MINT };
+                format!(
+                    "{label}  {color}{}{DIM}{}{RESET}  {v} / {high}  {color}{fraction}%{hint}",
+                    "█".repeat(fill),
+                    "─".repeat(20 - fill)
+                )
+            }
+            Node::Check(label, initial) => {
+                let checked = edit.unwrap_or(i32::from(*initial)) != 0;
+                let hint = if !id.is_empty() {
+                    self.visible.push(id.to_string());
+                    format!("  {DIM}:toggle {id}")
+                } else {
+                    String::new()
+                };
+                let mark = if checked { "[x]" } else { "[ ]" };
+                format!("{MINT}{mark} {label}{hint}")
+            }
+            Node::Divider => format!("{DIM}────────────────────────────────────────"),
+        };
+        self.body.push_str(&format!("{pad}{row}{RESET}\n"));
+    }
+}
+
+struct Engine {
+    store: Vec<Binding>,
+    ack: String,
+    serial: usize,
+}
+
+impl Engine {
+    fn event(&mut self, line: &str) -> Parsed<String> {
+        if line == ":reset" {
+            self.store.clear();
+            self.ack.clear();
+            return Ok(String::new());
+        }
+        // Look up controls in the bounded, reachable tree, not in the whole store.
+        let view = View::build(&self.store, None);
+        if let Some(action) = line.strip_prefix(":click ") {
+            let action = action.trim();
+            if !view.actions.iter().any(|a| a == action) {
+                return Err("no visible button");
+            }
+            self.ack = format!("ACK {action}  ·  local");
+            return Ok(String::new());
+        }
+        let mut parts = line.split_whitespace();
+        let cmd = parts.next().ok_or("expected command")?;
+        let id = parts.next().ok_or("expected control id")?;
+        if !view.visible.iter().any(|s| s == id) {
+            return Err("no visible control");
+        }
+        let b = self
+            .store
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or("unknown id")?;
+        let arg = parts.next();
+        if parts.next().is_some() {
+            return Err("extra argument");
+        }
+        b.edit = match (cmd, &b.node, arg) {
+            (":set", Node::Scale(_, _, lo, hi, true), Some(s)) => {
+                let v = s.parse::<i32>().map_err(|_| "expected integer")?;
+                Some(v.clamp(*lo, *hi))
+            }
+            (":toggle", Node::Check(_, initial), None) => {
+                Some(1 - b.edit.unwrap_or(i32::from(*initial)))
+            }
+            (":default", _, None) => None,
+            _ => return Err("invalid control command"),
+        };
+        Ok(format!("updated {id}"))
+    }
+
+    fn commit(&mut self, line: &str) -> Parsed<String> {
+        if line.starts_with(':') {
+            return self.event(line);
+        }
+        let next = Parser {
+            rest: line,
+            draft: false,
+        }
+        .assignment()?;
+        if let Some(b) = self.store.iter_mut().find(|b| b.id == next.id) {
+            b.replace(next);
+        } else {
+            if self.store.len() >= MAX_NAMES {
+                return Err("name limit");
+            }
+            self.store.push(next);
+        }
+        Ok(String::new())
+    }
+
+    fn frame(&mut self, raw: &[u8], complete: bool, overflow: bool, tty: bool) -> String {
+        let mut draft = None;
+        let mut note = String::new();
+        let mut error = "";
+        let text = match std::str::from_utf8(raw) {
+            Ok(s) => s,
+            Err(e) if !complete && e.error_len().is_none() => {
+                std::str::from_utf8(&raw[..e.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => {
+                error = "invalid UTF-8";
+                ""
+            }
+        };
+        let line = text.trim();
+        if overflow {
+            error = "line limit";
+        } else if !line.is_empty() {
+            if complete {
+                match self.commit(line) {
+                    Ok(s) => note = s,
+                    Err(msg) => error = msg,
+                }
+            } else {
+                draft = Parser {
+                    rest: line,
+                    draft: true,
+                }
+                .assignment()
+                .ok();
+            }
+        }
+        let view = View::build(&self.store, draft.as_ref());
+        if error.is_empty() {
+            error = view.problem;
+        }
+        self.serial += 1;
+        let status = if !error.is_empty() {
+            format!("{GOLD}error: {error}")
+        } else if !complete || view.pending > 0 {
+            format!("{SKY}streaming")
+        } else {
+            format!("{MINT}ready")
+        };
+        let mut out = String::new();
+        if tty {
+            out.push_str("\x1b[2J\x1b[H");
+        }
+        out.push_str(&view.body);
+        if !self.ack.is_empty() {
+            out.push_str(&format!("  {MINT}✓ {}{RESET}\n", self.ack));
+        }
+        out.push_str(&format!(
+            "  {DIM}ripple #{}  ·  {status}{RESET}  {DIM}{} pending  {note}{RESET}\n",
+            self.serial, view.pending
+        ));
+        if !tty {
+            out.push('\x1e');
+        }
+        out
+    }
+}
+
+fn stream() -> io::Result<()> {
+    let tty = io::stdout().is_terminal();
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut engine = Engine {
+        store: Vec::new(),
+        ack: String::new(),
+        serial: 0,
+    };
+    let mut buffer = [0u8; 4096];
+    let mut line = Vec::new();
+    let mut overflow = false;
+    loop {
+        let count = input.read(&mut buffer)?;
+        for &byte in &buffer[..count] {
+            if byte == b'\n' {
+                output.write_all(engine.frame(&line, true, overflow, tty).as_bytes())?;
+                output.flush()?;
+                line.clear();
+                overflow = false;
+            } else if line.len() < MAX_LINE {
+                line.push(byte);
+            } else {
+                overflow = true;
+            }
+        }
+        // Never wait for a newline to show a partial label. EOF commits the tail.
+        if !line.is_empty() {
+            output.write_all(engine.frame(&line, count == 0, overflow, tty).as_bytes())?;
+            output.flush()?;
+        }
+        if count == 0 {
+            return Ok(());
+        }
+    }
+}
+
+pub fn run() {
+    if let Err(e) = stream() {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            eprintln!("ripple: {e}");
+        }
+    }
+}

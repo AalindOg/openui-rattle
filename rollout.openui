@@ -1,0 +1,8 @@
+root = Stack([title, hold, health, details, limit, alert, note])
+title = Heading("Canary rollout  /  api-eu")
+hold = Button("Pause rollout", "pause")
+health = Meter("Healthy instances", 17, 24)
+details = Text("Three timeouts in the latest batch. Inspect before expanding.")
+limit = Slider("Next batch", 4, 1, 12)
+alert = Checkbox("Notify on-call", false)
+note = Badge("LOCAL REPLAY")

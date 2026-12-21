@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rattle — Japan Day Planner</title>
+<link rel="stylesheet" href="travel.css">
+<script defer src="chat.js"></script>
+</head>
+<body>
+<aside>
+ <strong>Rattle</strong>
+ <div class="place"><small>Japan &nbsp; / &nbsp; Day guide</small><h1>Kyoto</h1><small id="coords">35.01° N &nbsp; 135.77° E</small></div>
+ <svg class="stamp" viewBox="0 0 110 110" aria-hidden="true">
+ <circle cx="55" cy="55" r="51"/><circle cx="55" cy="55" r="47" stroke-dasharray="1 2"/>
+ <path id="arc" d="M16 55a39 39 0 0 1 78 0" stroke="none"/><text><textPath href="#arc" startOffset="50%" text-anchor="middle">J A P A N</textPath></text>
+ <circle cx="73" cy="43" r="6" fill="currentColor"/>
+ <path d="M55 27v11m-16 9q9 0 16-10 7 10 16 10zM50 47v5h10v-5M50 52q-6 6-15 7h40q-9-1-15-7M48 59v5h14v-5M48 64q-7 6-17 7h48q-10-1-17-7M43 71v9h24v-9M34 80h42M46 85h18"/></svg>
+</aside>
+<main>
+<header><b>Trip planner</b><button id="source" aria-controls="drawer" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M7 6l-6 6 6 6m10-12 6 6-6 6M14 3l-4 18"/></svg>Source</button></header>
+<section aria-label="Conversation"></section>
+<footer>
+<nav aria-label="Suggestions">
+<button><svg viewBox="0 0 24 24"><path d="M2 12a10 9 0 0 1 20 0ZM12 1v2m0 9v6a3 3 0 0 0 6 0"/></svg>Rain</button>
+<button><svg viewBox="0 0 24 24"><path d="M21 8H5a2 2 0 0 1 0-4h13v4M3 6v13h18V8m0 4h-6v3h6"/></svg>Budget</button>
+<button><svg viewBox="0 0 24 24"><rect x="5" y="6" width="14" height="15" rx="3"/><path d="M9 6V3h6v3m-6 6h6m-6 3h1"/></svg>Pack</button>
+<button><svg viewBox="0 0 24 24"><path d="M20 10q0 5-8 12-8-7-8-12a8 8 0 1 1 16 0"/><circle cx="12" cy="10" r="3"/></svg><span>Tokyo</span></button>
+</nav>
+<form><input autocomplete="off" maxlength="300" aria-label="Message" placeholder="Ask about your day in Japan…"><button aria-label="Send"><svg viewBox="0 0 24 24"><path d="M12 21V3m-7 7 7-7 7 7"/></svg></button></form>
+<div class="note">OpenUI × Rattle &nbsp; · &nbsp; Post-submission lab</div>
+</footer>
+</main>
+<dialog id="drawer" aria-label="Source">
+<header><b>Source</b><button id="close">Close ×</button></header>
+<p>The host plans the day in OpenUI. A local model can add a tip. The server runs the native Rattle CLI under QEMU.</p>
+<a target="_blank" rel="noopener" href="/original/">Original demo ↗</a> &nbsp; <a target="_blank" rel="noopener" href="https://github.com/AalindOg/openui-rattle">GitHub ↗</a>
+<p id="meta"></p><small>OpenUI program</small><pre></pre><small>Native frame</small><pre id="frame"></pre>
+</dialog>
+</body></html>
